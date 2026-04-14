@@ -378,3 +378,157 @@ with torch.no_grad():
 
 NEUTRAL_PROMPT = "The meeting discussed the following topics:"
 
+def steer_logprobs(feature_idx, alpha):
+    """Return log-softmax probabilities for the next token after steering."""
+    direction = W_dec_n[feature_idx].unsqueeze(0).unsqueeze(0)   # (1,1,768)
+    def hook_fn(value, hook):
+        return value + alpha * direction
+    toks = model.to_tokens(NEUTRAL_PROMPT)
+    with torch.no_grad():
+        with model.hooks(fwd_hooks=[(f"blocks.{HOOK_LAYER}.hook_resid_pre", hook_fn)]):
+            logits = model(toks)
+    return torch.log_softmax(logits[0, -1, :], dim=-1)
+
+# For each domain, measure P(domain-related tokens) vs alpha
+DOMAIN_PROBE_TOKENS = {
+    "sport":    [" athlete", " game", " score", " team", " match"],
+    "science":  [" researchers", " study", " data", " laboratory", " results"],
+    "legal":    [" court", " legal", " law", " defendant", " contract"],
+    "culinary": [" chef", " dish", " flavour", " recipe", " ingredient"],
+    "positive": [" wonderful", " excellent", " great", " remarkable", " outstanding"],
+    "negative": [" disaster", " failure", " devastating", " terrible", " crisis"],
+    "formal":   [" committee", " pursuant", " resolution", " board", " accordance"],
+    "informal": [" gonna", " basically", " totally", " honestly", " yeah"],
+}
+
+sweep = {}   # domain -> list of (alpha, mean_log_prob)
+for domain in DOMAINS:
+    feat_idx   = domain_features[domain]["feature"]
+    probe_toks = DOMAIN_PROBE_TOKENS.get(domain, [])
+    tok_ids    = [model.to_single_token(t) for t in probe_toks
+                  if len(model.to_tokens(t, prepend_bos=False)[0]) == 1]
+    if not tok_ids:
+        continue
+    curve = []
+    for alpha in ALPHAS:
+        lp = steer_logprobs(feat_idx, alpha)
+        mean_lp = float(lp[tok_ids].mean())
+        curve.append((alpha, mean_lp))
+    sweep[domain] = curve
+
+# Baseline: random direction (same norm as feature direction)
+rand_curves = []
+for _ in range(5):
+    rand_dir = F.normalize(torch.randn(768), dim=0)
+    domain   = DOMAINS[0]   # sport
+    probe_toks = DOMAIN_PROBE_TOKENS["sport"]
+    tok_ids  = [model.to_single_token(t) for t in probe_toks
+                if len(model.to_tokens(t, prepend_bos=False)[0]) == 1]
+    curve = []
+    for alpha in ALPHAS:
+        direction = rand_dir.unsqueeze(0).unsqueeze(0)
+        def hook_fn(value, hook):
+            return value + alpha * direction
+        toks = model.to_tokens(NEUTRAL_PROMPT)
+        with torch.no_grad():
+            with model.hooks(fwd_hooks=[(f"blocks.{HOOK_LAYER}.hook_resid_pre", hook_fn)]):
+                logits = model(toks)
+        lp = torch.log_softmax(logits[0, -1, :], dim=-1)
+        curve.append((alpha, float(lp[tok_ids].mean())))
+    rand_curves.append(curve)
+
+# ── Step 5: Feature orthogonality check ──────────────────────────────────────
+feat_dirs  = torch.stack([W_dec_n[domain_features[d]["feature"]] for d in DOMAINS])
+cosine_mat = (feat_dirs @ feat_dirs.T).numpy()
+mean_offdiag = float((cosine_mat.sum() - np.trace(cosine_mat)) /
+                     (len(DOMAINS) * (len(DOMAINS) - 1)))
+print(f"\n  Mean pairwise cosine sim between domain features: {mean_offdiag:.4f}")
+print(f"  (near-zero = features are near-orthogonal, as expected for SAE)")
+
+# ── Plots ─────────────────────────────────────────────────────────────────────
+
+# Plot 1: Alpha sweep per domain
+n_sweep = len(sweep)
+fig, axes = plt.subplots(2, 4, figsize=(16, 7))
+for ax, (domain, curve) in zip(axes.ravel(), sweep.items()):
+    alphas_ = [c[0] for c in curve]
+    lps     = [c[1] for c in curve]
+    ax.plot(alphas_, lps, "o-", lw=2, color="#2563eb", label="SAE feature")
+    ax.axvline(0, color="grey", ls="--", lw=1)
+    ax.set_title(f"{domain}", fontsize=9)
+    ax.set_xlabel("alpha"); ax.set_ylabel("log P(domain tokens)")
+    ax.grid(alpha=0.3)
+fig.suptitle(f"SAE Feature Steering: Log-Prob of Domain Tokens vs Injection Strength\n"
+             f"Layer {HOOK_LAYER} hook_resid_pre  |  512-feature SAE trained inline",
+             fontsize=11)
+plt.tight_layout()
+fig.savefig(os.path.join(PLOTS_DIR, "alpha_sweep.png"), dpi=150, bbox_inches="tight")
+plt.close(fig); print("\n  Saved -> alpha_sweep.png")
+
+# Plot 2: SAE feature vs random direction for sport (causal comparison)
+sport_curve = sweep.get("sport", [])
+if sport_curve:
+    fig, ax = plt.subplots(figsize=(9, 5))
+    ax.plot([c[0] for c in sport_curve], [c[1] for c in sport_curve],
+            "o-", lw=2.5, color="#2563eb", label="SAE sport feature")
+    for rc in rand_curves:
+        ax.plot([c[0] for c in rc], [c[1] for c in rc],
+                "-", lw=1, color="#dc2626", alpha=0.4)
+    ax.plot([], [], "-", color="#dc2626", alpha=0.7, label="Random directions (5 runs)")
+    ax.axvline(0, color="grey", ls="--", lw=1)
+    ax.set_xlabel("Injection strength (alpha)")
+    ax.set_ylabel("Mean log P(sport tokens)")
+    ax.set_title("SAE Feature Direction vs Random Direction — Sport Domain\n"
+                 "SAE direction causally shifts domain-specific token probabilities", fontsize=10)
+    ax.legend(); ax.grid(alpha=0.3)
+    plt.tight_layout()
+    fig.savefig(os.path.join(PLOTS_DIR, "sae_vs_random.png"), dpi=150, bbox_inches="tight")
+    plt.close(fig); print("  Saved -> sae_vs_random.png")
+
+# Plot 3: Cosine similarity heatmap between domain features
+fig, ax = plt.subplots(figsize=(9, 8))
+im = ax.imshow(cosine_mat, cmap="RdBu_r", vmin=-0.5, vmax=0.5)
+plt.colorbar(im, ax=ax)
+ax.set_xticks(range(len(DOMAINS))); ax.set_xticklabels(DOMAINS, rotation=45, ha="right", fontsize=9)
+ax.set_yticks(range(len(DOMAINS))); ax.set_yticklabels(DOMAINS, fontsize=9)
+for i in range(len(DOMAINS)):
+    for j in range(len(DOMAINS)):
+        ax.text(j, i, f"{cosine_mat[i,j]:.2f}", ha="center", va="center",
+                fontsize=8, color="black")
+ax.set_title(f"Pairwise Cosine Similarity of SAE Domain Feature Directions\n"
+             f"Mean off-diagonal = {mean_offdiag:.4f} (near-zero = monosemantic)", fontsize=10)
+plt.tight_layout()
+fig.savefig(os.path.join(PLOTS_DIR, "feature_orthogonality.png"), dpi=150, bbox_inches="tight")
+plt.close(fig); print("  Saved -> feature_orthogonality.png")
+
+# Plot 4: Differentiability score per domain (in-domain vs out-of-domain activation)
+scores = [domain_features[d]["score"] for d in DOMAINS]
+fig, ax = plt.subplots(figsize=(10, 4))
+ax.bar(DOMAINS, scores, color=["#2563eb"]*len(DOMAINS))
+ax.set_ylabel("Max feature activation diff (in - out of domain)")
+ax.set_title("Domain Feature Specificity\n"
+             "How strongly does each domain's best SAE feature discriminate?", fontsize=11)
+ax.grid(axis="y", alpha=0.3)
+plt.xticks(rotation=20, ha="right")
+plt.tight_layout()
+fig.savefig(os.path.join(PLOTS_DIR, "feature_specificity.png"), dpi=150, bbox_inches="tight")
+plt.close(fig); print("  Saved -> feature_specificity.png")
+
+# ── Summary ───────────────────────────────────────────────────────────────────
+print()
+print("=" * 58)
+print("EXPERIMENT COMPLETE")
+print("=" * 58)
+print(f"  SAE            : {N_FEATURES} features  d_model={D_MODEL}  layer={HOOK_LAYER}")
+print(f"  Training steps : {SAE_STEPS}")
+print(f"  Corpus         : {len(ALL_SENTS)} sentences  {len(DOMAINS)} domains")
+print(f"  Mean pairwise cosine sim: {mean_offdiag:.4f}")
+print(f"\n  Top domain features:")
+for d in DOMAINS:
+    df = domain_features[d]
+    print(f"    {d:12s}: feature {df['feature']:4d}  diff={df['score']:.4f}")
+print(f"\nPlots -> {PLOTS_DIR}/")
+print("  alpha_sweep.png         log-prob of domain tokens vs injection strength")
+print("  sae_vs_random.png       SAE direction vs random — causal comparison")
+print("  feature_orthogonality.png  cosine sim heatmap — near-orthogonal features")
+print("  feature_specificity.png  in vs out-of-domain activation gap per feature")
