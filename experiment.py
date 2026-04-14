@@ -263,3 +263,118 @@ CORPUS = {
     "The vibe was just really chill and everyone was in good spirits.",
     "Anyway, I'll catch you later and fill you in on everything.",
     "Pretty sure nobody knew what was going on but we figured it out.",
+    "Dude seriously that was so unexpected, I almost lost it.",
+    "Gonna need a bit more time but it'll all come together, trust me.",
+    "So we just decided to wing it and honestly it worked out fine.",
+    "Super casual, no big deal, just turned into a really good evening.",
+    "Thought it was gonna be awkward but everyone was really chilled.",
+    "Tell me everything when you get a chance, I'm dying to know.",
+    "Just grabbed a coffee and got cracking, sorted it in no time.",
+    "Basically the whole thing was a bit of a laugh from start to finish.",
+  ],
+}
+
+DOMAINS     = list(CORPUS.keys())
+ALL_SENTS   = [s for d in DOMAINS for s in CORPUS[d]]
+DOMAIN_LABS = [i for i, d in enumerate(DOMAINS) for _ in CORPUS[d]]
+
+# ── Load GPT-2 Small ──────────────────────────────────────────────────────────
+print("=" * 58)
+print("SAE Feature Steering — Pipeline")
+print("=" * 58)
+print("\nLoading GPT-2 Small...")
+model = HookedTransformer.from_pretrained("gpt2", device=DEVICE)
+model.eval()
+D_MODEL = model.cfg.d_model   # 768
+
+# ── Step 1: Collect layer-8 activations ──────────────────────────────────────
+print(f"\nStep 1: Collecting resid_pre activations at layer {HOOK_LAYER}...")
+all_acts, all_labs = [], []
+with torch.no_grad():
+    for sent, lab in zip(ALL_SENTS, DOMAIN_LABS):
+        toks = model.to_tokens(sent)
+        _, cache = model.run_with_cache(
+            toks,
+            names_filter=f"blocks.{HOOK_LAYER}.hook_resid_pre",
+        )
+        acts = cache[f"blocks.{HOOK_LAYER}.hook_resid_pre"][0]  # (T, 768)
+        # Take mean-pool over token positions for a sentence-level vector
+        all_acts.append(acts.mean(0).cpu())
+        all_labs.append(lab)
+
+acts_tensor = torch.stack(all_acts)   # (200, 768)
+labs_arr    = np.array(all_labs)
+print(f"  Collected {acts_tensor.shape[0]} sentence activations, shape {tuple(acts_tensor.shape)}")
+
+# ── Step 2: Train SAE ─────────────────────────────────────────────────────────
+print(f"\nStep 2: Training {N_FEATURES}-feature ReLU SAE ({SAE_STEPS} steps)...")
+
+class SAE(nn.Module):
+    def __init__(self, d_in, n_feat):
+        super().__init__()
+        self.W_enc = nn.Parameter(torch.randn(d_in, n_feat) * 0.02)
+        self.b_enc = nn.Parameter(torch.zeros(n_feat))
+        self.W_dec = nn.Parameter(torch.randn(n_feat, d_in) * 0.02)
+        self.b_dec = nn.Parameter(torch.zeros(d_in))
+        # Normalise decoder columns at init
+        with torch.no_grad():
+            self.W_dec.data = F.normalize(self.W_dec.data, dim=1)
+
+    def forward(self, x):
+        # Encode
+        f = F.relu(x @ self.W_enc + self.b_enc)   # (B, n_feat)
+        # Normalise decoder during forward (unit-norm features)
+        W_dec_n = F.normalize(self.W_dec, dim=1)
+        # Decode
+        x_hat = f @ W_dec_n + self.b_dec
+        return x_hat, f
+
+sae = SAE(D_MODEL, N_FEATURES)
+opt = torch.optim.Adam(sae.parameters(), lr=SAE_LR)
+
+# Training: cycle over activations with random batching
+BATCH_SAE = 32
+sae.train()
+for step in range(SAE_STEPS):
+    idx     = torch.randint(len(acts_tensor), (BATCH_SAE,))
+    x       = acts_tensor[idx]
+    x_hat, f = sae(x)
+    recon   = ((x - x_hat) ** 2).mean()
+    sparsity = L1_COEF * f.abs().mean()
+    loss    = recon + sparsity
+    opt.zero_grad(); loss.backward(); opt.step()
+
+sae.eval()
+print(f"  SAE trained. Final loss components at last step: "
+      f"recon={recon.item():.4f}  sparsity={sparsity.item():.4f}")
+
+# ── Step 3: Identify domain-specific features ─────────────────────────────────
+print("\nStep 3: Identifying domain-specific features...")
+
+# Get feature activations for all 200 sentences
+with torch.no_grad():
+    _, feat_acts = sae(acts_tensor)   # (200, 512)
+
+# For each domain, find the feature that most differentiates it from others
+# Criterion: max( mean_in_domain - mean_outside_domain ) per feature
+domain_features = {}
+for di, domain in enumerate(DOMAINS):
+    mask = (labs_arr == di)
+    mean_in   = feat_acts[mask].mean(0)
+    mean_out  = feat_acts[~mask].mean(0)
+    diff      = mean_in - mean_out
+    best_feat = int(diff.argmax())
+    score     = float(diff[best_feat])
+    domain_features[domain] = {"feature": best_feat, "score": score}
+    print(f"  {domain:12s}: feature {best_feat:4d}  "
+          f"(in={mean_in[best_feat]:.4f}  out={mean_out[best_feat]:.4f}  "
+          f"diff={score:.4f})")
+
+# ── Step 4: Steer with feature decoder directions ─────────────────────────────
+print(f"\nStep 4: Steering with decoder directions at layer {HOOK_LAYER}...")
+
+with torch.no_grad():
+    W_dec_n = F.normalize(sae.W_dec, dim=1)   # (512, 768)
+
+NEUTRAL_PROMPT = "The meeting discussed the following topics:"
+
